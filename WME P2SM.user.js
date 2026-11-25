@@ -1,5 +1,5 @@
 // ==UserScript==
-// @name        WME Permalink to several Maps
+// @name        WME Permalink to Several Maps
 // @description This script creates buttons to open pages of several other maps based on the WME coordinates
 // @namespace   https://github.com/iridium1-waze/WME-P2SM/blob/master/WME%20P2SM.user.js
 // @version     2026.11.25.01
