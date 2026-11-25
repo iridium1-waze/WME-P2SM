@@ -2,7 +2,7 @@
 // @name        WME Permalink to several Maps
 // @description This script creates buttons to open pages of several other maps based on the WME coordinates
 // @namespace   https://github.com/iridium1-waze/WME-P2SM/blob/master/WME%20P2SM.user.js
-// @version     2026.05.27.01
+// @version     2026.11.25.01
 
 // @match       https://*.waze.com/editor*
 // @match       https://*.waze.com/*/editor*
@@ -13,6 +13,7 @@
 // @license     MIT
 // @author		Iridium1
 // @grant       none
+// @run-at      document-idle
 // @downloadURL https://update.greasyfork.org/scripts/511905/WME%20Permalink%20to%20several%20Maps.user.js
 // @updateURL https://update.greasyfork.org/scripts/511905/WME%20Permalink%20to%20several%20Maps.meta.js
 // ==/UserScript==
@@ -60,314 +61,220 @@
 //2024.12.15.01: Fixed Mappy Link. (No feedback regarding zoom factor), updated Link to Geoportal Bayern, removed msn (no longer showning traffic data), same is on bing anyway.
 //2025.08.02.01: Updated Link for Bayerninfo and fixed an issue with the location placement
 //2026.05.27.01: Changed lookmap link to new URL - Thanks to derLipper and pox_online! Adjusted Zoom-Level
+//2026.11.25.01: Migrated to the official asynchronous WME SDK and SDK sidebar; added feedback for blocked tabs and loading errors.
 
-/* global W */
-/* global proj4 */
-/* global firstProj */
-/* global newtab */
-/* global OpenLayers */
-/* eslint-env jquery */ // we are working with jQuery
+(() => {
+    'use strict';
 
-// indicate used variables to be assigned
+    const version = '2026.11.25.01';
+    const proj4Url = 'https://cdnjs.cloudflare.com/ajax/libs/proj4js/2.4.4/proj4.js';
+    const bayernProjection = '+proj=utm +zone=32 +ellps=GRS80 +towgs84=0,0,0,0,0,0,0 +units=m +no_defs';
+    let proj4Load;
 
-var p2sm_version = "2026.05.27.01";
+    function loadProj4() {
+        if (!proj4Load) {
+            proj4Load = new Promise((resolve, reject) => {
+                const script = document.createElement('script');
+                const timeout = window.setTimeout(() => finish(), 15000);
 
-function getCenterZoom() {
-    var map = W.map.getOLMap()
-    var zoom = map.getZoom()
-    var center = map.getCenter().transform(new OpenLayers.Projection('EPSG:900913'), new OpenLayers.Projection('EPSG:4326'))
-    center.zoom = zoom
-    return center
-}
+                function finish(proj4) {
+                    window.clearTimeout(timeout);
+                    script.onload = script.onerror = null;
+                    script.remove();
+                    if (typeof proj4 === 'function') {
+                        resolve(proj4);
+                    } else {
+                        reject(new Error('Die Koordinatenumrechnung (Proj4js) konnte nicht geladen werden.'));
+                    }
+                }
 
-function add_Buttons() {
-    if (document.getElementById('user-info') == null) {
-        setTimeout(add_Buttons, 500)
-        console.log('user-info element not yet available, page still loading')
-        return
+                script.src = proj4Url;
+                script.onload = () => finish(window.proj4);
+                script.onerror = () => finish();
+                document.head.append(script);
+            }).catch((error) => {
+                proj4Load = undefined;
+                throw error;
+            });
+        }
+        return proj4Load;
     }
-    if (!W.loginManager.user) {
-        W.loginManager.events.register('login', null, add_Buttons)
-        W.loginManager.events.register('loginStatus', null, add_Buttons)
-        // Double check as event might have triggered already
-        if (!W.loginManager.user) {
-            return
+
+    async function bayernAtlasUrl({lon, lat, zoom}) {
+        const proj4 = await loadProj4();
+        const [east, north] = proj4(bayernProjection, [lon, lat]);
+        if (!Number.isFinite(east) || !Number.isFinite(north)) {
+            throw new Error('Die BayernAtlas-Koordinaten konnten nicht berechnet werden.');
+        }
+        return `https://atlas.bayern.de/?c=${east},${north}&z=${zoom - 0.5}&r=0&l=atkis&t=ba`;
+    }
+
+    function bayerninfoUrl({lon, lat}) {
+        const bounds = [lat - 0.01, lon - 0.01, lat + 0.01, lon + 0.01].join('%2C');
+        const now = new Date();
+        const then = new Date(now);
+        then.setDate(then.getDate() + 28);
+        return `https://www.bayerninfo.de/de/baustellenkalender?bounds=${bounds}` +
+            `&datetimeFrom=${encodeURIComponent(now.toISOString())}&datetimeTo=${encodeURIComponent(then.toISOString())}`;
+    }
+
+    function basemapUrl({lon, lat, zoom}) {
+        const config = {
+            lat, lon, zoom: 0.985 * zoom - 1.05, styleID: 0, pitch: 0, bearing: 0,
+            saturation: 0, brightness: 0, hiddenControls: [], hiddenLayers: [],
+            changedLayers: [], hiddenSubGroups: [], changedSubGroups: [], externalStyleURL: '',
+        };
+        return `https://basemap.de/viewer?config=${btoa(JSON.stringify(config))}`;
+    }
+
+    const groups = [
+        ['ALLGEMEINE KARTEN', 'DarkSlateGrey', [
+            ['Google', '3bltdQi', ({lat, lon, zoom}) => `https://www.google.com/maps/@${lat},${lon},${zoom}z/data=!5m1!1e1`],
+            ['Bing', '2ESClzU', ({lat, lon, zoom}) => `https://www.bing.com/maps/traffic?cp=${lat}~${lon}&lvl=${zoom - 1}`],
+            ['OSM', '3jCiB2j', ({lat, lon, zoom}) => `http://www.openstreetmap.org/#map=${zoom}/${lat}/${lon}`],
+            ['ViaM', '3hSLI0O', ({lat, lon}) =>
+                `https://www.viamichelin.de/karten-stadtplan/verkehr?bounds=${lon * 1.0001}~${lat * 1.0001}~${lon * 0.9999}~${lat * 0.9999}` +
+                `&center=${lon}~${lat}&detailedView=true&itinerary=&page=1&poiCategories=0`],
+            ['Here', '2YZi7eS', ({lat, lon, zoom}) => `https://wego.here.com/traffic/explore?map=${lat},${lon},${zoom},traffic`],
+            ['Mappy', '2EVea3B', ({lat, lon}) => `https://en.mappy.com/plan#/${lat}%2C${lon}`],
+            ['TomTom', '2QJPZry', ({lat, lon, zoom}) => `https://plan.tomtom.com/de?p=${lat},${lon},${zoom - 1}z`],
+            ['Apple', '497XfDw', ({lat, lon, zoom}) => `https://duckduckgo.com/?q=${lat},${lon},${zoom}&iaxm=maps`],
+            ['Lookmap', '3XVRJA4', ({lat, lon, zoom}) => `https://lookmap.skzk.dev/#c=${zoom}/${lat}/${lon}`],
+        ]],
+        ['BLITZER', 'DarkCyan', [
+            ['SpeedCam', '2QNtBha', 'https://www.scdb.info/de/karte/'],
+            ['Blitzer.de', '4aF5O9X', ({lat, lon, zoom}) => `https://map.atudo.com/v4/?lat=${lat}&lng=${lon}&zoom=${zoom}`],
+            ['OSM Blitzer', '2QNtBha', ({lat, lon, zoom}) => `http://frink.bplaced.de/blitzer/#map=${zoom}/${lat}/${lon}`],
+        ]],
+        ['GESCHWINDIGKEITEN / BILDER', 'DarkGreen', [
+            ['Mapillary', '2DlCYBo', ({lat, lon, zoom}) => `https://www.mapillary.com/app/?lat=${lat}&lng=${lon}&z=${0.991 * zoom - 1.0997}`],
+            ['OSBrowser', '2Gfre4s', ({lat, lon, zoom}) => `https://www.openstreetbrowser.org/#map=${zoom}/${lat}/${lon}&categories=car_maxspeed`],
+            ['KartaView', '3sNABM3', ({lat, lon, zoom}) => `https://kartaview.org/map/@${lat},${lon},${zoom - 1}z`],
+        ]],
+        ['GEOPORTALE', 'MediumBlue', [
+            ['BY Atlas', '2YXn1sK', bayernAtlasUrl],
+            ['Bayerninfo', '2Y3CfyA', bayerninfoUrl],
+            ['Basemap', '2QJJ8OZ', basemapUrl],
+        ]],
+        ['WAZE INTERN', 'LightSeaGreen', [
+            ['Reporting', '3jEtjWg', ({lat, lon, zoom}) => `https://www.waze.com/partnerhub/map-tool?lat=${lat}&lon=${lon}&zoom=${zoom - 1}`],
+        ]],
+    ];
+
+    async function getCenterZoom(sdk) {
+        const [center, zoom] = await Promise.all([sdk.Map.getMapCenter(), sdk.Map.getZoomLevel()]);
+        if (!Number.isFinite(center?.lon) || !Number.isFinite(center?.lat) || !Number.isFinite(zoom)) {
+            throw new Error('Der Kartenausschnitt ist noch nicht verfügbar.');
+        }
+        return {lon: center.lon, lat: center.lat, zoom};
+    }
+
+    async function openService(sdk, label, destination, status) {
+        status.textContent = '';
+        let tab;
+        try {
+            // Reserve the tab within the click gesture, before awaiting the SDK.
+            tab = window.open('about:blank', '_blank');
+            if (!tab) {
+                status.textContent = `${label}: Der Browser hat den neuen Tab blockiert. Bitte Pop-ups für Waze erlauben.`;
+                return;
+            }
+            tab.opener = null;
+            const url = typeof destination === 'string' ? destination : await destination(await getCenterZoom(sdk));
+            if (tab.closed) {
+                status.textContent = `${label}: Der neue Tab wurde vor dem Laden geschlossen.`;
+                return;
+            }
+            tab.location.replace(url);
+        } catch (error) {
+            status.textContent = `${label}: ${error instanceof Error ? error.message : 'Die Karte konnte nicht geöffnet werden.'}`;
+            if (tab && !tab.closed) tab.close();
+            console.error(`[P2SM] ${label}`, error);
         }
     }
-    if ("undefined" == typeof proj4) {
-        // Using Proj4js to transform coordinates. See http://proj4js.org/
-        var script = document.createElement('script') // dynamic load the library from https://cdnjs.com/libraries/proj4js
-        script.type = 'text/javascript'
-        script.src = 'https://cdnjs.cloudflare.com/ajax/libs/proj4js/2.4.4/proj4.js'
-        document.getElementsByTagName('head')[0].appendChild(script) // Add it to the end of the head section of the page (could change 'head' to 'body' to add it to the end of the body section instead)
-    }
 
-    // Style sheet for buttons
-    var style = document.createElement('style')
-    style.type = 'text/css'
-    style.append('#sidepanel-p2sm > div { margin-bottom: 1em; }')
-    style.append('#sidepanel-p2sm button { color: inherit;text-align: left; padding-left: 23px; width: 31%; height: 27px; margin: 1.1%; font-size: 83%; font-weight:500; background-repeat: no-repeat; border-radius: 7px; border-color: LightGrey; border-width: 1thin; background-position: 2px, center }')
-    style.append('#sidepanel-p2sm .txtbtn { width: 96%;text-align: center;font-weight: bold;border: 1px solid silver;background-color: ghostwhite; }')
-    document.getElementsByTagName('head')[0].appendChild(style)
+    function makePanel(sdk) {
+        const panel = document.createElement('section');
+        panel.id = 'sidepanel-p2sm';
+        const style = document.createElement('style');
+        style.textContent = `
+            #sidepanel-p2sm > :is(div, section, p) { margin-bottom: 1em; }
+            #sidepanel-p2sm .p2sm-heading {
+                margin: 0 0 0.35em; padding: 4px; border: 1px solid silver; border-radius: 7px;
+                background: ghostwhite; text-align: center; font-size: 0.9em; font-weight: bold;
+            }
+            #sidepanel-p2sm .p2sm-buttons { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; }
+            #sidepanel-p2sm button {
+                color: inherit; text-align: left; padding: 3px 2px 3px 23px; min-height: 27px;
+                font-size: 83%; font-weight: 500; border: 1px solid lightgrey; border-radius: 7px;
+                background-repeat: no-repeat; background-position: 2px center; overflow-wrap: anywhere;
+            }
+            #sidepanel-p2sm .p2sm-error:not(:empty) { margin-top: 0.4em; font-weight: bold; }
+        `;
+        const info = document.createElement('div');
+        const update = document.createElement('a');
+        update.href = 'https://update.greasyfork.org/scripts/511905/WME%20Permalink%20to%20Several%20Maps.user.js';
+        update.target = '_blank';
+        update.rel = 'noopener noreferrer';
+        update.textContent = `P2SM V${version} - Check for Updates`;
+        info.append(update);
+        panel.append(style, info);
 
-    // define buttons
-    var btn_google = $('<button style="background-image: url(https://bit.ly/3bltdQi);">Google</button>')
-    btn_google.click(() => {
-        var cz = getCenterZoom()
-        var mapsUrl = 'https://www.google.com/maps/@' + cz.lat + ',' + cz.lon + ',' + cz.zoom + 'z/data=!5m1!1e1'
-        window.open(mapsUrl, '_blank');
-    })
-
-    var btn_googlesat = $('<button style="width: 90px;height: 24px;font-size:90%;">Google Sat</button>')
-    btn_googlesat.click(() => {
-        var cz = getCenterZoom()
-        var mapsUrl = 'https://www.google.com/maps/@' + cz.lat + ',' + cz.lon + ',' + cz.zoom + 'z/data=!5m1!1e1'
-        window.open(mapsUrl, '_blank');
-    })
-
-    var btn_bing = $('<button style="background-image: url(https://bit.ly/2ESClzU);">Bing</button>')
-    btn_bing.click(() => {
-        var cz = getCenterZoom()
-        cz.zoom -= 1
-        var mapsUrl = 'https://www.bing.com/maps/traffic?cp=' + cz.lat + '~' + cz.lon + '&lvl=' + cz.zoom
-        window.open(mapsUrl, '_blank');
-    })
-
-    var btn_osm = $('<button style="background-image: url(https://bit.ly/3jCiB2j);">OSM</button>')
-    btn_osm.click(() => {
-        var cz = getCenterZoom()
-        var mapsUrl = 'http://www.openstreetmap.org/#map=' + cz.zoom + '/' + cz.lat + '/' + cz.lon
-        window.open(mapsUrl, '_blank');
-    })
-
-    // https://duckduckgo.com/?q=48.1438654413661%2C11.413202257558536%2C17&iaxm=maps (Apple)
-    var btn_apple = $('<button style="background-image: url(https://bit.ly/497XfDw);">Apple</button>')
-    btn_apple.click(() => {
-        var cz = getCenterZoom()
-        var mapsUrl = 'https://duckduckgo.com/?q=' + cz.lat + ',' + cz.lon + ',' + cz.zoom + '&iaxm=maps'
-        window.open(mapsUrl, '_blank');
-    })
-
-  //https://www.viamichelin.de/karten-stadtplan/verkehr?bounds=10.856722502563473~48.04212268258002~10.878523497436527~48.05778931741998&center=10.867623~48.049956&&detailedView=true&itinerary=&page=1&poiCategories=0
-    var btn_vm = $('<button style="background-image: url(https://bit.ly/3hSLI0O);">ViaM</button>')
-    btn_vm.click(() => {
-        var cz = getCenterZoom()
-        cz.zoom -= 1
-        var mapsUrl = 'https://www.viamichelin.de/karten-stadtplan/verkehr?bounds=' + cz.lon*1.0001 + '~' + cz.lat*1.0001 + '~' + cz.lon *0.9999 + '~' + cz.lat*0.9999 + '&center=' + cz.lon + '~' +cz.lat+ '&detailedView=true&itinerary=&page=1&poiCategories=0'
-        window.open(mapsUrl, '_blank');
-    })
-
-    // https://wego.here.com/?map=53.24623,7.77117,18,satellite&x=ep
-    var btn_here = $('<button style="background-image: url(https://bit.ly/2YZi7eS);">Here</button>')
-    btn_here.click(() => {
-        var cz = getCenterZoom()
-        var mapsUrl = 'https://wego.here.com/traffic/explore?map=' + cz.lat + ',' + cz.lon + ',' + cz.zoom + ',traffic'
-        window.open(mapsUrl, '_blank');
-    })
-
-    // https://www.mapillary.com/app/?lat=49.97940953634415&lng=9.127301585621836&z=14.19223566766781&focus=map
-    var btn_mapillary = $('<button style="background-image: url(https://bit.ly/2DlCYBo);">Mapillary</button>')
-    btn_mapillary.click(() => {
-        var cz = getCenterZoom()
-        cz.zoom = 0.991 * cz.zoom - 1.0997
-        var mapsUrl = 'https://www.mapillary.com/app/?lat=' + cz.lat + '&lng=' + cz.lon + '&z=' + cz.zoom
-        window.open(mapsUrl, '_blank');
-    })
-
-    // https://www.openstreetbrowser.org/#map=18/51.18321/6.71228&categories=car_maxspeed
-    var btn_osbrowser = $('<button style="background-image: url(https://bit.ly/2Gfre4s);">OSBrowser</button>')
-    btn_osbrowser.click(() => {
-        var cz = getCenterZoom()
-        var mapsUrl = 'https://www.openstreetbrowser.org/#map=' + cz.zoom + '/' + cz.lat + '/' + cz.lon + '&categories=car_maxspeed'
-        window.open(mapsUrl, '_blank');
-    })
-
-    // https://en.mappy.com/plan#/49.041426495%2C9.144027995
-    var btn_mappy = $('<button style="background-image: url(https://bit.ly/2EVea3B);">Mappy</button>')
-    btn_mappy.click(() => {
-        var cz = getCenterZoom()
-        var mapsUrl = 'https://en.mappy.com/plan#/' + cz.lat + '%2C' + cz.lon
-        window.open(mapsUrl, '_blank');
-    })
-
-    // https://map.atudo.com/v4/?lat=52.1548982153146&lng=10.4580277141803&zoom=30
-	var btn_blitzer_de = $('<button style="background-image: url(https://bit.ly/4aF5O9X);">Blitzer.de</button>')
-	btn_blitzer_de.click(() => {
-		var cz = getCenterZoom()
-		var mapsUrl = 'https://map.atudo.com/v4/?lat=' + cz.lat + '&lng=' + cz.lon + '&zoom=' + cz.zoom
-		window.open(mapsUrl, '_blank');
-	})
-
-    // http://map.scdb.info/speedcameramap/ll/51.563412,9.997559/z/12
-    var btn_speedcam = $('<button style="background-image: url(https://bit.ly/2QNtBha);">SpeedCam</button>')
-    btn_speedcam.click(() => {
-        var cz = getCenterZoom()
-        var mapsUrl = 'https://www.scdb.info/de/karte/'
-        window.open(mapsUrl, '_blank');
-    })
-
-    // https://atlas.bayern.de/?c=628328,5321528&z=17.54&r=0&l=atkis&t=ba
-    var btn_byatlas = $('<button style="background-image: url(https://bit.ly/2YXn1sK);">BY Atlas</button>')
-    btn_byatlas.click(() => {
-        var cz = getCenterZoom()
-        cz.zoom -= 0.5
-
-        if (!proj4) {
-            console.log('proj4 not loaded :-(')
-            return
+        for (const [title, color, services] of groups) {
+            const section = document.createElement('section');
+            const heading = document.createElement('h3');
+            heading.className = 'p2sm-heading';
+            heading.textContent = title;
+            heading.style.color = color;
+            const buttons = document.createElement('div');
+            buttons.className = 'p2sm-buttons';
+            const status = document.createElement('div');
+            status.className = 'p2sm-error';
+            status.setAttribute('role', 'alert');
+            for (const [label, icon, destination] of services) {
+                const button = document.createElement('button');
+                button.type = 'button';
+                button.textContent = label;
+                button.style.backgroundImage = `url(https://bit.ly/${icon})`;
+                button.addEventListener('click', () => openService(sdk, label, destination, status));
+                buttons.append(button);
+            }
+            section.append(heading, buttons, status);
+            panel.append(section);
         }
 
-        var firstProj = '+proj=utm +zone=32 +ellps=GRS80 +towgs84=0,0,0,0,0,0,0 +units=m +no_defs'
-        var utm = proj4(firstProj, [cz.lon, cz.lat])
-        var mapsUrl = 'https://atlas.bayern.de/?c=' + utm[0] + ',' + utm[1] + '&z=' + cz.zoom + '&r=0&l=atkis&t=ba'
-        window.open(mapsUrl, '_blank');
-    })
+        const warning = document.createElement('p');
+        const warningIcon = document.createElement('span');
+        warningIcon.setAttribute('aria-hidden', 'true');
+        warningIcon.textContent = '⚠ ';
+        warning.append(warningIcon, 'Hinweis: Einige der externen Karten sind als Informationsquelle zur Kartenbearbeitung nicht zulässig!');
+        panel.append(warning);
+        return panel;
+    }
 
-    // https://basemap.de/viewer/?config=<Base64 encoded coordinates>
-    var btn_basemap = $('<button style="background-image: url(https://bit.ly/2QJJ8OZ);">Basemap</button>')
-    btn_basemap.click(() => {
-        var cz = getCenterZoom()
-        cz.zoom = 0.985 * cz.zoom - 1.05
-        var mapsUrl = 'https://basemap.de/viewer?config=' + btoa('{"lat":' + cz.lat + ',"lon":' + cz.lon + ',"zoom":' + cz.zoom + ',"styleID":0,"pitch":0,"bearing":0,"saturation":0,"brightness":0,"hiddenControls":[],"hiddenLayers":[],"changedLayers":[],"hiddenSubGroups":[],"changedSubGroups":[],"externalStyleURL":""}')
-        window.open(mapsUrl, '_blank');
-    })
+    async function init() {
+        if (!window.SDK_INITIALIZED) throw new Error('WME SDK nicht verfügbar.');
+        await window.SDK_INITIALIZED;
+        const sdk = window.getWmeSdk({scriptId: 'WME-P2SM', scriptName: 'WME Permalink to several Maps', mode: 'async'});
+        // Listen before checking state so that late injection and a readiness transition both work.
+        const ready = sdk.Events.once({eventName: 'wme-ready'});
+        await Promise.race([ready, sdk.State.isReady().then((isReady) => isReady ? undefined : ready)]);
+        const panel = makePanel(sdk);
+        const {tabLabel, tabPane} = await sdk.Sidebar.registerScriptTab();
+        tabLabel.append('P2SM');
+        tabPane.append(panel);
+    }
 
-    // http://frink.bplaced.de/blitzer/#map=11/51.9026/10.5036
-    var btn_osmblitzer = $('<button style="background-image: url(https://bit.ly/2QNtBha);">OSM Blitzer</button>')
-    btn_osmblitzer.click(() => {
-        var cz = getCenterZoom()
-        var mapsUrl = 'http://frink.bplaced.de/blitzer/#map=' + cz.zoom + '/' + cz.lat + '/' + cz.lon
-        window.open(mapsUrl, '_blank');
-    })
+    function start() {
+        init().catch((error) => {
+            console.error('[P2SM] Initialisierung fehlgeschlagen.', error);
+            window.alert('P2SM konnte nicht geladen werden. Details stehen in der Browser-Konsole.');
+        });
+    }
 
-    // https://mydrive.tomtom.com/de_de/#mode=viewport+viewport=49.76137,9.70753,15,0,-0+ver=3
-    var btn_tomtom = $('<button style="background-image: url(https://bit.ly/2QJPZry);">TomTom</button>')
-    btn_tomtom.click(() => {
-        var cz = getCenterZoom()
-        cz.zoom -= 1
-        var mapsUrl = 'https://plan.tomtom.com/de?p=' + cz.lat + ',' + cz.lon + ',' + cz.zoom + 'z'
-        window.open(mapsUrl, '_blank');
-    })
-
-    // Waze Reportingtool (Partner Hub): https://www.waze.com/partnerhub/map-tool?lat=48.053457344200254&lon=11.06443238703241&zoom=18
-    var btn_reporting = $('<button style="background-image: url(https://bit.ly/3jEtjWg);">Reporting</button>')
-    btn_reporting.click(() => {
-        var cz = getCenterZoom()
-        cz.zoom -= 1
-        var mapsUrl = 'https://www.waze.com/partnerhub/map-tool?lat=' + cz.lat + '&lon=' + cz.lon + '&zoom=' + cz.zoom
-        window.open(mapsUrl,'_blank');
-    })
-
-    // https://kartaview.org/map/@48.110432829485546,11.527876853942873,16z
-    var btn_kartaview = $('<button style="background-image: url(https://bit.ly/3sNABM3);">KartaView</button>')
-    btn_kartaview.click(() => {
-        var cz = getCenterZoom()
-        cz.zoom -= 1
-        var mapsUrl = 'https://kartaview.org/map/@' + cz.lat + ',' + cz.lon + ',' + cz.zoom + 'z'
-        window.open(mapsUrl, '_blank');
-    })
-
-    // https://bayerninfo.de/de/baustellenkalender?bounds=48.088327%2C11.186653%2C48.081225%2C11.206061
-    var btn_byinfo = $('<button style="background-image: url(https://bit.ly/2Y3CfyA);">Bayerninfo</button>')
-    btn_byinfo.click(() => {
-        var cz = getCenterZoom()
-	var latOffset = 0.01;
-    var lonOffset = 0.01;
-    var northLat = cz.lat + latOffset;
-    var southLat = cz.lat - latOffset;
-    var eastLon = cz.lon + lonOffset;
-    var westLon = cz.lon - lonOffset;
-    var bounds = southLat + '%2C' + westLon + '%2C' + northLat + '%2C' + eastLon;
-    var now = new Date();
-    var then = new Date()
-    then.setDate(then.getDate() + 28)
-	var fromDate = now.toISOString().replace(/:/g, '%3A');
-	var toDate = then.toISOString().replace(/:/g, '%3A');
-
-        let mapsUrl = 'https://www.bayerninfo.de/de/baustellenkalender?bounds=' + bounds;
-         mapsUrl += '&datetimeFrom=' + fromDate + '&datetimeTo=' + toDate;
-        window.open(mapsUrl, '_blank');
-    })
-
-    // old: https://lookmap.eu.pythonanywhere.com/#c=20/48.053487/11.064571&p=48.053487/11.064571&a=208.15/-5.87
-	// new: https://https://lookmap.skzk.dev/#c=20/48.053532/11.064585
-
-    var btn_lookmap = $('<button style="background-image: url(https://bit.ly/3XVRJA4);">Lookmap</button>')
-    btn_lookmap.click(() => {
-        var cz = getCenterZoom()
-        var mapsUrl = ' https://lookmap.skzk.dev/#c=' + cz.zoom + '/' + cz.lat + '/' + cz.lon ;
-        window.open(mapsUrl, '_blank');
-    })
-
-    // alert("Create Tab");
-    let userTabs = document.getElementById('user-info')
-    let navTabs = document.getElementsByClassName('nav-tabs', userTabs)[0]
-    let tabContent = document.getElementsByClassName('tab-content', userTabs)[0]
-    let newtab = ''
-
-    newtab = document.createElement('li')
-    newtab.innerHTML = '<a href="#sidepanel-p2sm" data-toggle="tab">P2SM</a>'
-    navTabs.appendChild(newtab)
-
-    // add new box to left of the map
-    let addon = document.createElement('section')
-    addon.id = 'sidepanel-p2sm'
-    addon.className = 'tab-pane'
-    tabContent.appendChild(addon)
-
-    let divInfo 	= $('<div id="p2sm-Info"></div>')
-    let divAllgem 	= $('<div id="p2sm-Allgem" style="color: DarkSlateGrey;"></div>')
-    let divBlitzer 	= $('<div id="p2sm-Blitzer" style="color: DarkCyan;"></div>')
-    let divBilder 	= $('<div id="p2sm-Bilder" style="color: DarkGreen;"></div>')
-    let divGeoPort 	= $('<div id="p2sm-GeoPort" style="color: MediumBlue;"></div>')
-    let divMisc 	= $('<div id="p2sm-Misc" style="color: LightSeaGreen;"></div>')
-
-    let txtinfo = $('<a href="https://update.greasyfork.org/scripts/511905/WME%20Permalink%20to%20Several%20Maps.user.js" target="_blank">P2SM V' + p2sm_version + ' - Check for Updates</a>')
-    let txtbtn1 = $('<button class="txtbtn">ALLGEMEINE KARTEN</button>')
-    let txtbtn2 = $('<button class="txtbtn">BLITZER</button>')
-    let txtbtn3 = $('<button class="txtbtn">GESCHWINDIGKEITEN / BILDER</button>')
-    let txtbtn4 = $('<button class="txtbtn">GEOPORTALE</button>')
-    let txtbtn5 = $('<button class="txtbtn">WAZE INTERN</button>')
-    let safeSourcesText = $('<div><i class="w-icon w-icon-warning" style="font-size: 30px;float: left;margin-right: 50x;margin-bottom: 20px;"></i> Hinweis: Einige der externen Karten sind als Informationsquelle zur Kartenbearbeitung nicht zulässig!</div>')
-
-    $('#sidepanel-p2sm').append(divInfo)
-    divInfo.append(txtinfo)
-
-    $('#sidepanel-p2sm').append(divAllgem)
-    divAllgem.append(txtbtn1) //  ■■■■■ "ALLGEMEINE KARTEN" ■■■■■
-    divAllgem.append(btn_google) // GOOGLE
-    divAllgem.append(btn_bing) // BING
-    divAllgem.append(btn_osm) // OSM
-    divAllgem.append(btn_vm) // VIAM
-    divAllgem.append(btn_here) // HERE
-    divAllgem.append(btn_mappy) // MAPPY
-    divAllgem.append(btn_tomtom) // TOMTOM
-    divAllgem.append(btn_apple) // APPLE
-    divAllgem.append(btn_lookmap) //LOOKMAP
-
-    $('#sidepanel-p2sm').append(divBlitzer)
-    divBlitzer.append(txtbtn2) //  //  ■■■■■ "BLITZER" ■■■■■
-    divBlitzer.append(btn_speedcam) // SPEEDCAM DB
-	divBlitzer.append(btn_blitzer_de) // BLITZER.DE
-    divBlitzer.append(btn_osmblitzer) // OSM BLITZER
-
-    $('#sidepanel-p2sm').append(divBilder)
-    divBilder.append(txtbtn3) // // ■■■■■ "GESCHWINDIGKEITEN / BILDER" ■■■■■
-    divBilder.append(btn_mapillary) // MAPILLARY
-    divBilder.append(btn_osbrowser) // OSBROWSER
-    divBilder.append(btn_kartaview) // KARTAVIEW
-
-    $('#sidepanel-p2sm').append(divGeoPort)
-    divGeoPort.append(txtbtn4) // // ■■■■■ "GEOPORTALE" ■■■■■
-    divGeoPort.append(btn_byatlas) // BAYERNATLAS
-    divGeoPort.append(btn_byinfo) // BAYERNINFO
-    divGeoPort.append(btn_basemap) // BASEMAP
-
-    $('#sidepanel-p2sm').append(divMisc)
-    divMisc.append(txtbtn5) // // ■■■■■ "WAZE INTERN" ■■■■■
-    divMisc.append(btn_reporting) // Waze Reporting
-
-    $('#sidepanel-p2sm').append(safeSourcesText)
-}
-
-add_Buttons()
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', start, {once: true});
+    } else {
+        start();
+    }
+})();
