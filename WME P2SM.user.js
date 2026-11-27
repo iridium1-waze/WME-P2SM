@@ -1,13 +1,14 @@
 // ==UserScript==
-// @name        WME Permalink to Several Maps
+// @name        WME Permalink to several Maps
 // @description This script creates buttons to open pages of several other maps based on the WME coordinates
 // @namespace   https://github.com/iridium1-waze/WME-P2SM/blob/master/WME%20P2SM.user.js
-// @version     2026.11.25.01
+// @version     2026.11.27.01
 
 // @match       https://*.waze.com/editor*
 // @match       https://*.waze.com/*/editor*
 // @match       https://beta.waze.com/editor*
 // @match       https://beta.waze.com/*/editor*
+// @exclude     /^https:\/\/(?:[^\/]+\.)?waze\.com\/(?:[^\/?#]+\/)?user\/editor(?:[\/?#]|$)/
 // @icon        https://raw.githubusercontent.com/iridium1-waze/WME-Core-Files/master/map_icon.png
 // @syncURL     https://github.com/iridium1-waze/WME-P2SM/raw/main/WME-P2SM.user.js
 // @license     MIT
@@ -62,11 +63,14 @@
 //2025.08.02.01: Updated Link for Bayerninfo and fixed an issue with the location placement
 //2026.05.27.01: Changed lookmap link to new URL - Thanks to derLipper and pox_online! Adjusted Zoom-Level
 //2026.11.25.01: Migrated to the official asynchronous WME SDK and SDK sidebar; added feedback for blocked tabs and loading errors.
+//2026.11.27.01: Restrict startup to WME editor routes to prevent SDK error alerts on public profiles.
 
 (() => {
     'use strict';
 
-    const version = '2026.11.25.01';
+    if (!/^\/(?:[A-Za-z]{2}(?:-[A-Za-z0-9]{2,8})*\/)?editor(?:\/|$)/.test(window.location.pathname)) return;
+
+    const version = '2026.11.27.01';
     const proj4Url = 'https://cdnjs.cloudflare.com/ajax/libs/proj4js/2.4.4/proj4.js';
     const bayernProjection = '+proj=utm +zone=32 +ellps=GRS80 +towgs84=0,0,0,0,0,0,0 +units=m +no_defs';
     let proj4Load;
