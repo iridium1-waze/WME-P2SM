@@ -2,7 +2,7 @@
 // @name        WME Permalink to several Maps
 // @description This script creates buttons to open pages of several other maps based on the WME coordinates
 // @namespace   https://github.com/iridium1-waze/WME-P2SM/blob/master/WME%20P2SM.user.js
-// @version     2026.11.27.01
+// @version     2026.11.27.04
 
 // @match       https://*.waze.com/editor*
 // @match       https://*.waze.com/*/editor*
@@ -54,7 +54,6 @@
 //2024.03.25.01: Design and Icon changes
 //2024.04.03.01: Added Blitzer.de, Open Issue: SCDB positioning not yet working, at least page loads with defaults
 //2024.04.07.01: Typo in version number
-//2024.05.17.01: Quick-Fix for ViaMichelin - URL no longer working. ToDo: Work on zoom settings
 //2024.10.04.01: Added Lookmap
 //2024.10.08.01: Added webhook for Greasy Fork - thanks to Dancingman81!
 //2024.10.08.02: Sync Link Fixed
@@ -62,15 +61,18 @@
 //2024.12.15.01: Fixed Mappy Link. (No feedback regarding zoom factor), updated Link to Geoportal Bayern, removed msn (no longer showning traffic data), same is on bing anyway.
 //2025.08.02.01: Updated Link for Bayerninfo and fixed an issue with the location placement
 //2026.05.27.01: Changed lookmap link to new URL - Thanks to derLipper and pox_online! Adjusted Zoom-Level
-//2026.11.25.01: Migrated to the official asynchronous WME SDK and SDK sidebar; added feedback for blocked tabs and loading errors.
-//2026.11.27.01: Restrict startup to WME editor routes to prevent SDK error alerts on public profiles.
+//2026.11.25.01: Migrated to the official asynchronous WME SDK and SDK sidebar; added feedback for blocked tabs and loading errors
+//2026.11.27.01: Restrict startup to WME editor routes to prevent SDK error alerts on public profiles
+//2026.11.27.02: Wait for WME SDK startup and support both synchronous and asynchronous readiness checks
+//2026.11.27.03: Removed an obsolete map integration (ViaMichelin as TomTom is the basis anyway)
+//2026.11.27.04: Open Apple Maps insted of duckduckgo directly with the current WME map center and visible extent
 
 (() => {
     'use strict';
 
     if (!/^\/(?:[A-Za-z]{2}(?:-[A-Za-z0-9]{2,8})*\/)?editor(?:\/|$)/.test(window.location.pathname)) return;
 
-    const version = '2026.11.27.01';
+    const version = '2026.11.27.04';
     const proj4Url = 'https://cdnjs.cloudflare.com/ajax/libs/proj4js/2.4.4/proj4.js';
     const bayernProjection = '+proj=utm +zone=32 +ellps=GRS80 +towgs84=0,0,0,0,0,0,0 +units=m +no_defs';
     let proj4Load;
@@ -131,18 +133,42 @@
         return `https://basemap.de/viewer?config=${btoa(JSON.stringify(config))}`;
     }
 
+    async function appleMapsUrl(sdk) {
+        const [center, extent] = await Promise.all([sdk.Map.getMapCenter(), sdk.Map.getMapExtent()]);
+        const unavailable = 'Der Kartenausschnitt ist noch nicht verfügbar.';
+        if (!Array.isArray(extent) || extent.length !== 4) throw new Error(unavailable);
+
+        const [west, south, east, north] = extent;
+        const {lat, lon} = center ?? {};
+        const rawWidth = east - west;
+        if (![west, south, east, north, lat, lon, rawWidth].every(Number.isFinite) ||
+            south < -90 || north > 90 || Math.abs(lat) > 90 || Math.abs(lon) > 180) {
+            throw new Error(unavailable);
+        }
+
+        // Preserve a full-world extent before wrapping date-line crossings.
+        const width = Math.abs(rawWidth) >= 360 ? 360 : rawWidth < 0 ? rawWidth + 360 : rawWidth;
+        const decimal = (value) => value.toFixed(12).replace(/\.?0+$/, '');
+        const latSpan = decimal(north - south);
+        const lonSpan = decimal(width);
+        if (Number(latSpan) <= 0 || Number(lonSpan) <= 0) throw new Error(unavailable);
+
+        const query = new URLSearchParams({
+            center: `${decimal(lat)},${decimal(lon)}`,
+            span: `${latSpan},${lonSpan}`,
+        });
+        return `https://maps.apple.com/frame?${query}`;
+    }
+
     const groups = [
         ['ALLGEMEINE KARTEN', 'DarkSlateGrey', [
             ['Google', '3bltdQi', ({lat, lon, zoom}) => `https://www.google.com/maps/@${lat},${lon},${zoom}z/data=!5m1!1e1`],
             ['Bing', '2ESClzU', ({lat, lon, zoom}) => `https://www.bing.com/maps/traffic?cp=${lat}~${lon}&lvl=${zoom - 1}`],
             ['OSM', '3jCiB2j', ({lat, lon, zoom}) => `http://www.openstreetmap.org/#map=${zoom}/${lat}/${lon}`],
-            ['ViaM', '3hSLI0O', ({lat, lon}) =>
-                `https://www.viamichelin.de/karten-stadtplan/verkehr?bounds=${lon * 1.0001}~${lat * 1.0001}~${lon * 0.9999}~${lat * 0.9999}` +
-                `&center=${lon}~${lat}&detailedView=true&itinerary=&page=1&poiCategories=0`],
             ['Here', '2YZi7eS', ({lat, lon, zoom}) => `https://wego.here.com/traffic/explore?map=${lat},${lon},${zoom},traffic`],
             ['Mappy', '2EVea3B', ({lat, lon}) => `https://en.mappy.com/plan#/${lat}%2C${lon}`],
             ['TomTom', '2QJPZry', ({lat, lon, zoom}) => `https://plan.tomtom.com/de?p=${lat},${lon},${zoom - 1}z`],
-            ['Apple', '497XfDw', ({lat, lon, zoom}) => `https://duckduckgo.com/?q=${lat},${lon},${zoom}&iaxm=maps`],
+            ['Apple', '497XfDw', {fromSdk: appleMapsUrl}],
             ['Lookmap', '3XVRJA4', ({lat, lon, zoom}) => `https://lookmap.skzk.dev/#c=${zoom}/${lat}/${lon}`],
         ]],
         ['BLITZER', 'DarkCyan', [
@@ -184,7 +210,14 @@
                 return;
             }
             tab.opener = null;
-            const url = typeof destination === 'string' ? destination : await destination(await getCenterZoom(sdk));
+            let url;
+            if (typeof destination === 'string') {
+                url = destination;
+            } else if (typeof destination === 'function') {
+                url = await destination(await getCenterZoom(sdk));
+            } else {
+                url = await destination.fromSdk(sdk);
+            }
             if (tab.closed) {
                 status.textContent = `${label}: Der neue Tab wurde vor dem Laden geschlossen.`;
                 return;
@@ -256,29 +289,140 @@
         return panel;
     }
 
-    async function init() {
-        if (!window.SDK_INITIALIZED) throw new Error('WME SDK nicht verfügbar.');
-        await window.SDK_INITIALIZED;
-        const sdk = window.getWmeSdk({scriptId: 'WME-P2SM', scriptName: 'WME Permalink to several Maps', mode: 'async'});
-        // Listen before checking state so that late injection and a readiness transition both work.
-        const ready = sdk.Events.once({eventName: 'wme-ready'});
-        await Promise.race([ready, sdk.State.isReady().then((isReady) => isReady ? undefined : ready)]);
-        const panel = makePanel(sdk);
-        const {tabLabel, tabPane} = await sdk.Sidebar.registerScriptTab();
-        tabLabel.append('P2SM');
-        tabPane.append(panel);
+    const sdkTimeout = 30000;
+    const readyTimeout = 45000;
+    const sidebarTimeout = 15000;
+
+    class StartupError extends Error {}
+
+    async function withStartupTimeout(promise, delay, message) {
+        let timeout;
+        try {
+            return await Promise.race([promise, new Promise((_, reject) => {
+                timeout = window.setTimeout(() => reject(new StartupError(message)), delay);
+            })]);
+        } finally {
+            window.clearTimeout(timeout);
+        }
     }
 
-    function start() {
-        init().catch((error) => {
-            console.error('[P2SM] Initialisierung fehlgeschlagen.', error);
-            window.alert('P2SM konnte nicht geladen werden. Details stehen in der Browser-Konsole.');
+    async function waitForGlobal(read, deadline, name) {
+        while (true) {
+            const value = read();
+            // Do not let the async return adopt SDK_INITIALIZED before we can time it out.
+            if (value) return {value};
+            const remaining = deadline - performance.now();
+            if (remaining <= 0) throw new StartupError(`Zeitüberschreitung: ${name} wurde vom WME nicht bereitgestellt.`);
+            await new Promise((resolve) => window.setTimeout(resolve, Math.min(100, remaining)));
+        }
+    }
+
+    async function waitForSdk() {
+        const deadline = performance.now() + sdkTimeout;
+        const {value: initialized} = await waitForGlobal(() => window.SDK_INITIALIZED, deadline, 'SDK_INITIALIZED');
+        const initialization = Promise.resolve(initialized).catch(() => {
+            throw new StartupError('WME hat die SDK-Initialisierung (SDK_INITIALIZED) abgelehnt.');
         });
+        await withStartupTimeout(initialization, Math.max(0, deadline - performance.now()),
+            'Zeitüberschreitung: SDK_INITIALIZED wurde nicht abgeschlossen.');
+        const {value: getSdk} = await waitForGlobal(() => {
+            const read = window.getWmeSdk;
+            return typeof read === 'function' && read;
+        }, deadline, 'getWmeSdk');
+        return getSdk;
     }
 
-    if (document.readyState === 'loading') {
-        document.addEventListener('DOMContentLoaded', start, {once: true});
-    } else {
-        start();
+    async function waitForDocument() {
+        if (document.readyState !== 'loading') return;
+        let onReady;
+        const ready = new Promise((resolve) => {
+            onReady = resolve;
+            document.addEventListener('DOMContentLoaded', onReady, {once: true});
+        });
+        try {
+            await withStartupTimeout(ready, sdkTimeout, 'Zeitüberschreitung beim Laden des WME-Dokuments (DOMContentLoaded).');
+        } finally {
+            document.removeEventListener('DOMContentLoaded', onReady);
+        }
     }
+
+    async function waitForEditor(sdk) {
+        let unsubscribe;
+        let subscriptionFailed = false;
+        let stateFailed = false;
+        const ready = new Promise((resolve, reject) => {
+            // Unlike once(), on() lets us detach if the state check or the timeout wins.
+            try {
+                unsubscribe = sdk.Events.on({eventName: 'wme-ready', eventHandler: resolve});
+            } catch {
+                subscriptionFailed = true;
+            }
+
+            Promise.resolve().then(() => sdk.State.isReady()).then((isReady) => {
+                if (isReady === true) resolve();
+                else if (subscriptionFailed) reject(new StartupError('WME ist noch nicht bereit; das Ereignis wme-ready konnte nicht abonniert werden.'));
+            }, () => {
+                stateFailed = true;
+                if (subscriptionFailed) reject(new StartupError('WME-Bereitschaft konnte weder über wme-ready noch über State.isReady geprüft werden.'));
+            });
+        });
+
+        let timeout;
+        try {
+            await Promise.race([ready, new Promise((_, reject) => {
+                timeout = window.setTimeout(() => {
+                    const detail = subscriptionFailed ? 'wme-ready konnte nicht abonniert werden.'
+                        : stateFailed ? 'Kein wme-ready; State.isReady ist fehlgeschlagen.' : 'WME hat keine Bereitschaft gemeldet (wme-ready / State.isReady).';
+                    reject(new StartupError(`Zeitüberschreitung: ${detail}`));
+                }, readyTimeout);
+            })]);
+        } finally {
+            window.clearTimeout(timeout);
+            if (unsubscribe) {
+                Promise.resolve().then(() => unsubscribe()).catch(() => {
+                    console.warn('[P2SM] Die Registrierung für wme-ready konnte nicht entfernt werden.');
+                });
+            }
+        }
+    }
+
+    async function mountPanel(sdk, panel) {
+        const registration = Promise.resolve(sdk.Sidebar.registerScriptTab());
+        try {
+            const {tabLabel, tabPane} = await withStartupTimeout(registration, sidebarTimeout,
+                'Zeitüberschreitung beim Registrieren des P2SM-Tabs in der WME-Seitenleiste.');
+            tabLabel.append('P2SM');
+            tabPane.append(panel);
+        } catch (error) {
+            // Only remove our tab if registration succeeds, even if it finishes after the timeout.
+            registration.then(() => sdk.Sidebar.removeScriptTab(), () => {}).catch(() => {
+                console.warn('[P2SM] Der unvollständige P2SM-Tab konnte nicht entfernt werden.');
+            });
+            throw error;
+        }
+    }
+
+    async function start() {
+        let phase = 'WME-SDK laden';
+        try {
+            const getSdk = await waitForSdk();
+            phase = 'WME-Dokument laden';
+            await waitForDocument();
+            phase = 'WME-SDK-Instanz erstellen (getWmeSdk)';
+            const sdk = getSdk.call(window, {scriptId: 'WME-P2SM', scriptName: 'WME Permalink to several Maps', mode: 'async'});
+            phase = 'Auf WME-Bereitschaft warten';
+            await waitForEditor(sdk);
+            phase = 'P2SM-Tab erstellen';
+            const panel = makePanel(sdk);
+            phase = 'P2SM-Tab in der WME-Seitenleiste registrieren';
+            await mountPanel(sdk, panel);
+        } catch (error) {
+            const detail = error instanceof StartupError ? ` ${error.message}` : '';
+            const message = `P2SM-Start fehlgeschlagen (${phase}).${detail}`;
+            console.error(`[P2SM] ${message}`);
+            window.alert(message);
+        }
+    }
+
+    start();
 })();
