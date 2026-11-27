@@ -67,13 +67,11 @@
 //2026.11.27.03: Removed an obsolete map integration.
 //2026.11.27.04: Open Apple Maps directly with the current WME map center and visible extent.
 //2026.11.27.05: Added persistent sidebar layout controls for visibility, category and button order, compact mode, and icons only.
-
-//2026.11.27.06: Redesigned the SDK tab, isolated its styles, and made layout settings and version visible.
-
-//2026.11.27.07: Added in-tab drag sorting for categories and map buttons, with keyboard-accessible arrows.
-//2026.11.27.08: Integrated German portals from WME L2DEGEO into the configurable Geoportale category.
-//2026.11.27.09: Renamed the Reporting button to Waze Partner Hub.
-//2026.11.27.10: Added persistent per-button visibility to layout settings, independent of category visibility and sorting.
+//2026.11.27.06: Redesigned the SDK tab, isolated its styles, and made layout settings and version visible
+//2026.11.27.07: Added in-tab drag sorting for categories and map buttons, with keyboard-accessible arrows
+//2026.11.27.08: Integrated German portals from WME L2DEGEO into the configurable Geoportale category
+//2026.11.27.09: Renamed the Reporting button to Waze Partner Hub
+//2026.11.27.10: Added persistent per-button visibility to layout settings, independent of category visibility and sorting
 
 (() => {
     'use strict';
