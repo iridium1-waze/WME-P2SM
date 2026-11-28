@@ -2,7 +2,7 @@
 // @name        WME Permalink to several Maps
 // @description This script creates buttons to open pages of several other maps based on the WME coordinates
 // @namespace   https://github.com/iridium1-waze/WME-P2SM/blob/master/WME%20P2SM.user.js
-// @version     2026.11.27.10
+// @version     2026.11.28.02
 
 // @match       https://*.waze.com/editor*
 // @match       https://*.waze.com/*/editor*
@@ -61,24 +61,26 @@
 //2024.12.15.01: Fixed Mappy Link. (No feedback regarding zoom factor), updated Link to Geoportal Bayern, removed msn (no longer showning traffic data), same is on bing anyway.
 //2025.08.02.01: Updated Link for Bayerninfo and fixed an issue with the location placement
 //2026.05.27.01: Changed lookmap link to new URL - Thanks to derLipper and pox_online! Adjusted Zoom-Level
-//2026.11.25.01: Migrated to the official asynchronous WME SDK and SDK sidebar; added feedback for blocked tabs and loading errors.
-//2026.11.27.01: Restrict startup to WME editor routes to prevent SDK error alerts on public profiles.
-//2026.11.27.02: Wait for WME SDK startup and support both synchronous and asynchronous readiness checks.
-//2026.11.27.03: Removed an obsolete map integration.
-//2026.11.27.04: Open Apple Maps directly with the current WME map center and visible extent.
-//2026.11.27.05: Added persistent sidebar layout controls for visibility, category and button order, compact mode, and icons only.
+//2026.11.25.01: Migrated to the official asynchronous WME SDK and SDK sidebar; added feedback for blocked tabs and loading errors
+//2026.11.27.01: Restrict startup to WME editor routes to prevent SDK error alerts on public profiles
+//2026.11.27.02: Wait for WME SDK startup and support both synchronous and asynchronous readiness checks
+//2026.11.27.03: Removed an obsolete map integration
+//2026.11.27.04: Open Apple Maps directly with the current WME map center and visible extent
+//2026.11.27.05: Added persistent sidebar layout controls for visibility, category and button order, compact mode, and icons only
 //2026.11.27.06: Redesigned the SDK tab, isolated its styles, and made layout settings and version visible
 //2026.11.27.07: Added in-tab drag sorting for categories and map buttons, with keyboard-accessible arrows
 //2026.11.27.08: Integrated German portals from WME L2DEGEO into the configurable Geoportale category
-//2026.11.27.09: Renamed the Reporting button to Waze Partner Hub
+//2026.11.27.09: Renamed the Reporting button to Waze Partner Hu
 //2026.11.27.10: Added persistent per-button visibility to layout settings, independent of category visibility and sorting
+//2026.11.28.01: SpeedCam shows WME street and locality for manual entry in the public SCDB search; no automatic submission
+//2026.11.28.02: SpeedCam opens the public SCDB speed camera map instead of the search page; WME street and locality remain available to copy locally
 
 (() => {
     'use strict';
 
     if (!/^\/(?:[A-Za-z]{2}(?:-[A-Za-z0-9]{2,8})*\/)?editor(?:\/|$)/.test(window.location.pathname)) return;
 
-    const version = '2026.11.27.10';
+    const version = '2026.11.28.02';
     const panelId = 'wme-p2sm-sidebar-root';
     const startupKey = Symbol.for('wme-p2sm:sidebar-startup');
     if (window[startupKey]) return;
@@ -227,6 +229,8 @@
     const flagsUrl = 'https://raw.githubusercontent.com/iridium1-waze/WME-L2DEGEO/main/';
     const flagIcon = (flag, initials, shared = false) => ({url: `${flagsUrl}${flag}.png`, initials, shared});
 
+    const scdbMapUrl = 'https://www.scdb.info/de/karte/';
+
     const groups = [
         ['general', 'ALLGEMEINE KARTEN', [
             ['google', 'Google', '3bltdQi', ({lat, lon, zoom}) => `https://www.google.com/maps/@${lat},${lon},${zoom}z/data=!5m1!1e1`],
@@ -239,7 +243,7 @@
             ['lookmap', 'Lookmap', '3XVRJA4', ({lat, lon, zoom}) => `https://lookmap.skzk.dev/#c=${zoom}/${lat}/${lon}`],
         ]],
         ['speedcams', 'BLITZER', [
-            ['scdb', 'SpeedCam', '2QNtBha', 'https://www.scdb.info/de/karte/'],
+            ['scdb', 'SpeedCam', '2QNtBha', scdbMapUrl],
             ['blitzer-de', 'Blitzer.de', '4aF5O9X', ({lat, lon, zoom}) => `https://map.atudo.com/v4/?lat=${lat}&lng=${lon}&zoom=${zoom}`],
             ['osm-speedcams', 'OSM Blitzer', '2QNtBha', ({lat, lon, zoom}) => `http://frink.bplaced.de/blitzer/#map=${zoom}/${lat}/${lon}`],
         ]],
@@ -276,6 +280,104 @@
             ['waze-reporting', 'Waze Partner Hub', '3jEtjWg', ({lat, lon, zoom}) => `https://www.waze.com/partnerhub/map-tool?lat=${lat}&lon=${lon}&zoom=${zoom - 1}`],
         ]],
     ];
+
+    const scdbSearchRadius = 250;
+    const scdbAmbiguityMargin = 12;
+    const scdbAddressLimit = 32;
+    // Official SDK ROAD_TYPE IDs; exclude private roads, parking lots and non-road features.
+    const scdbRoadTypes = new Set([1, 2, 3, 4, 6, 7, 22]);
+
+    function isScdbRoad(segment) {
+        return Number.isSafeInteger(segment?.id) && scdbRoadTypes.has(segment.roadType);
+    }
+
+    function readScdbAddress(address) {
+        const name = (item) => item?.isEmpty !== true && typeof item?.name === 'string'
+            ? item.name.trim().replace(/\s+/g, ' ') : '';
+        return {street: name(address?.street), place: name(address?.city)};
+    }
+
+    function roadDistance(geometry, {lon, lat}) {
+        if (geometry?.type !== 'LineString' || !Array.isArray(geometry.coordinates)) return Infinity;
+        // Project locally to metres and measure to each edge, not to vertices or the centroid.
+        const mPerDegree = Math.PI * 6371008.8 / 180;
+        const lonScale = mPerDegree * Math.cos(lat * Math.PI / 180);
+        const wrap = (degrees) => (degrees + 540) % 360 - 180;
+        let previous;
+        let best = Infinity;
+        for (const point of geometry.coordinates) {
+            if (!Array.isArray(point) || !Number.isFinite(point[0]) || Math.abs(point[0]) > 180 ||
+                !Number.isFinite(point[1]) || Math.abs(point[1]) > 90) {
+                previous = undefined;
+                continue;
+            }
+            if (previous) {
+                const delta = wrap(point[0] - previous[0]);
+                const x = (wrap(previous[0] - lon + delta / 2) - delta / 2) * lonScale;
+                const y = (previous[1] - lat) * mPerDegree;
+                const dx = delta * lonScale;
+                const dy = (point[1] - previous[1]) * mPerDegree;
+                const lengthSquared = dx * dx + dy * dy;
+                const t = lengthSquared ? Math.max(0, Math.min(1, -(x * dx + y * dy) / lengthSquared)) : 0;
+                best = Math.min(best, Math.hypot(x + t * dx, y + t * dy));
+            }
+            previous = point;
+        }
+        return best;
+    }
+
+    async function getScdbLocation(sdk, signal) {
+        const segments = sdk.DataModel.Segments;
+        const selection = await sdk.Editing.getSelection();
+        signal.throwIfAborted();
+        const ids = selection?.objectType === 'segment' ? selection.ids : [];
+        if (ids.length > 1) return {message: 'Mehrere Segmente ausgewählt. Bitte nur ein Straßensegment auswählen.'};
+
+        const getAddress = async (segmentId) => {
+            signal.throwIfAborted();
+            return readScdbAddress(await segments.getAddress({segmentId}));
+        };
+        let selectionNote = '';
+        if (ids.length === 1) {
+            const segment = await segments.getById({segmentId: ids[0]});
+            if (isScdbRoad(segment)) {
+                const address = await getAddress(segment.id);
+                if (address.street) return {...address, message: 'Quelle: ausgewähltes WME-Straßensegment.'};
+            }
+            selectionNote = 'Die Auswahl ist keine benannte, geeignete Straße. ';
+        }
+
+        signal.throwIfAborted();
+        const [center, loaded] = await Promise.all([sdk.Map.getMapCenter(), segments.getAll()]);
+        signal.throwIfAborted();
+        if (!Number.isFinite(center?.lon) || Math.abs(center.lon) > 180 ||
+            !Number.isFinite(center?.lat) || Math.abs(center.lat) > 90) {
+            return {message: 'Die WME-Kartenmitte ist noch nicht verfügbar.'};
+        }
+        const candidates = loaded.filter((segment) => isScdbRoad(segment) && Number.isSafeInteger(segment.primaryStreetId))
+            .map((segment) => ({id: segment.id, distance: roadDistance(segment.geometry, center)}))
+            .filter(({distance}) => distance <= scdbSearchRadius)
+            .sort((a, b) => a.distance - b.distance);
+        const addressKey = ({street, place}) => JSON.stringify([street, place].map((value) => value.normalize('NFC').toLowerCase()));
+        let best;
+        let checked = 0;
+        for (const {id, distance} of candidates) {
+            if (best && distance - best.distance > scdbAmbiguityMargin) break;
+            if (checked++ >= scdbAddressLimit) {
+                return {message: selectionNote + 'Zu viele nahe Straßensegmente. Bitte ein Straßensegment auswählen.'};
+            }
+            const address = await getAddress(id);
+            if (!address.street) continue;
+            if (!best) best = {...address, distance};
+            else if (addressKey(address) !== addressKey(best)) {
+                return {message: selectionNote + 'Mehrere Straßen oder Orte liegen ähnlich nah. Bitte das gewünschte Straßensegment auswählen.'};
+            }
+        }
+        if (!best) {
+            return {message: selectionNote + `Keine benannte, geeignete Straße im geladenen WME-Ausschnitt bis ${scdbSearchRadius} m. Bitte näher heranzoomen oder ein Straßensegment auswählen.`};
+        }
+        return {...best, message: selectionNote + `Quelle: nächste benannte WME-Straße, ca. ${Math.round(best.distance)} m von der Kartenmitte.`};
+    }
 
     async function getCenterZoom(sdk) {
         const [center, zoom] = await Promise.all([sdk.Map.getMapCenter(), sdk.Map.getZoomLevel()]);
@@ -490,6 +592,13 @@
             .p2sm-layout select { width: 100%; }
             .p2sm-layout .p2sm-help { margin: .15rem 0; font-size: 12px; color: var(--p2sm-muted); }
             .p2sm-layout .p2sm-error:not(:empty) { margin-top: var(--p2sm-gap); color: var(--p2sm-error); font-weight: 600; }
+            .p2sm-layout .p2sm-scdb { display: grid; gap: .3rem; margin-top: var(--p2sm-gap); }
+            .p2sm-scdb label { display: grid; gap: .15rem; }
+            .p2sm-scdb input {
+                width: 100%; min-width: 0; padding: .3rem; border: 1px solid var(--p2sm-line);
+                border-radius: .35rem; background: var(--p2sm-tile); color: var(--p2sm-ink); font: inherit;
+            }
+            .p2sm-scdb a { justify-self: start; color: var(--p2sm-accent); text-decoration: underline; }
             .p2sm-layout .p2sm-warning { background: var(--p2sm-warning); color: var(--p2sm-warning-ink); font-size: 12px; }
             .p2sm-layout .p2sm-sr-only { margin-block-end: -1px; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
         `;
@@ -586,6 +695,57 @@
         panel.append(header, body, live);
         shadow.append(style, panel);
 
+        const scdbHost = element('div');
+        const scdbHelper = element('fieldset', 'p2sm-scdb');
+        scdbHelper.hidden = true;
+        const scdbStatus = element('p', 'p2sm-help');
+        scdbStatus.setAttribute('role', 'status');
+        function scdbField(title) {
+            const label = element('label');
+            const input = element('input');
+            input.type = 'text';
+            input.readOnly = true;
+            input.addEventListener('click', () => input.select());
+            label.append(element('span', '', title), input);
+            label.hidden = true;
+            scdbHelper.append(label);
+            return (value) => {
+                input.value = value ?? '';
+                label.hidden = !value;
+            };
+        }
+        const showStreet = scdbField('Straße');
+        const showPlace = scdbField('Ort');
+        const scdbLink = element('a', '', 'SCDB-Blitzerkarte öffnen');
+        scdbLink.href = scdbMapUrl;
+        scdbLink.target = '_blank';
+        scdbLink.rel = 'noopener noreferrer';
+        scdbHelper.prepend(element('legend', '', 'SpeedCam · SCDB-Blitzerkarte'));
+        scdbHelper.append(scdbStatus, element('p', 'p2sm-help',
+            'Straße und Ort aus WME können hier kopiert werden. Die Blitzerkarte öffnet sich separat, ohne WME-Daten zu übernehmen.'), scdbLink);
+        scdbHost.append(scdbHelper);
+
+        async function prepareScdb(button) {
+            scdbHelper.hidden = false;
+            showStreet();
+            showPlace();
+            scdbStatus.textContent = 'Straße und Ort werden aus WME ermittelt …';
+            button.disabled = true;
+            const controller = new AbortController();
+            try {
+                const {street, place, message} = await withTimeout(getScdbLocation(sdk, controller.signal), 3000,
+                    'Zeitüberschreitung beim Lesen der WME-Straßendaten.');
+                showStreet(street);
+                showPlace(place);
+                scdbStatus.textContent = message + (street && !place ? ' Für dieses Segment ist in WME kein Ort eingetragen.' : '');
+            } catch {
+                scdbStatus.textContent = 'WME-Straßendaten sind momentan nicht verfügbar. Bitte erneut versuchen.';
+            } finally {
+                controller.abort();
+                button.disabled = false;
+            }
+        }
+
         const categoryViews = new Map(groups.map(([id, title, services]) => {
             const section = element('section', 'p2sm-card');
             section.dataset.category = id;
@@ -611,10 +771,12 @@
                 badge.append(fallback, image);
                 image.src = icon.url ?? `https://bit.ly/${icon}`;
                 button.append(badge, element('span', 'p2sm-map-label', label));
-                button.addEventListener('click', () => openService(sdk, label, destination, status));
+                button.addEventListener('click', () => serviceId === 'scdb'
+                    ? prepareScdb(button) : openService(sdk, label, destination, status));
                 return [serviceId, {label, button}];
             }));
             section.append(element('h3', 'p2sm-heading', title), buttons, status);
+            if (id === 'speedcams') section.append(scdbHost);
             return [id, {title, section, buttons, views}];
         }));
 
@@ -624,6 +786,7 @@
         }
 
         function renderMaps() {
+            scdbHost.hidden = layout.hiddenButtons.includes('scdb');
             const sections = [];
             for (const id of layout.groupOrder) {
                 if (layout.hiddenGroups.includes(id)) continue;
